@@ -23,6 +23,8 @@ export type CreateFlagInput = { key: string } & Partial<FlagState>;
 
 export type FlagSnapshot = FlagState & { key: string; version: number };
 
+export type SdkFlag = Omit<FlagSnapshot, 'description'>;
+
 const NEW_FLAG: FlagState = {
   description: null,
   enabled: false,
@@ -162,6 +164,18 @@ export class FlagsService {
     return {
       key: flag.key,
       description: flag.description,
+      enabled: flag.enabled,
+      rolloutType: flag.rolloutType,
+      rolloutValue: flag.rolloutValue,
+      rules: flag.rules,
+      version: flag.version,
+    };
+  }
+
+  /** The fields an SDK needs to evaluate the flag. */
+  sdkView(flag: FeatureFlag): SdkFlag {
+    return {
+      key: flag.key,
       enabled: flag.enabled,
       rolloutType: flag.rolloutType,
       rolloutValue: flag.rolloutValue,

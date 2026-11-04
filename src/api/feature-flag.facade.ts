@@ -1,5 +1,11 @@
 import { Injectable } from '@nestjs/common';
 
+import {
+  type ApiKeyClient,
+  type ApiKeyView,
+  ApiKeysService,
+  type CreatedApiKey,
+} from '../api-keys/api-keys.service.js';
 import { type AuditPage, AuditService } from '../audit/audit.service.js';
 import {
   type AuthTokens,
@@ -19,6 +25,7 @@ import {
   type CreateFlagInput,
   type FlagState,
   FlagsService,
+  type SdkFlag,
 } from '../flags/flags.service.js';
 import type { RoleName } from '../roles/role-name.js';
 import { Role } from '../roles/role.entity.js';
@@ -37,7 +44,11 @@ export interface CreateUserRequest {
 
 export type UserWithRoles = User & { roles: RoleName[] };
 
-export type { AuditPage };
+export type { ApiKeyClient, ApiKeyView, AuditPage, CreatedApiKey };
+
+export interface SdkFlagList {
+  flags: SdkFlag[];
+}
 
 export interface HistoryPage {
   companyId?: string;
@@ -59,6 +70,7 @@ export class FeatureFlagFacade {
     private readonly auth: AuthService,
     private readonly flags: FlagsService,
     private readonly audit: AuditService,
+    private readonly apiKeys: ApiKeysService,
     private readonly transactions: TransactionRunner,
   ) {}
 
@@ -115,6 +127,7 @@ export class FeatureFlagFacade {
       const userIds = await this.users.softDeleteByCompany(id, tx);
       await this.roles.removeAllRolesForUsers(userIds, tx);
       await this.flags.softDeleteByCompany(id, tx);
+      await this.apiKeys.softDeleteByCompany(id, tx);
     });
   }
 
@@ -373,6 +386,38 @@ export class FeatureFlagFacade {
       );
       return restored;
     });
+  }
+
+  /** Creates an API key in the caller's company (company row locked for the key limit). */
+  createApiKey(actor: TokenSubject, name: string): Promise<CreatedApiKey> {
+    const companyId = this.flags.resolveCompany(this.auth.tenantScope(actor));
+    return this.transactions.run(async (tx) => {
+      await this.companies.lockForUpdate(companyId, tx);
+      return this.apiKeys.create(companyId, name, actor.userId, tx);
+    });
+  }
+
+  /** The caller's company's API keys, newest first. */
+  listApiKeys(actor: TokenSubject): Promise<ApiKeyView[]> {
+    const companyId = this.flags.resolveCompany(this.auth.tenantScope(actor));
+    return this.apiKeys.list(companyId);
+  }
+
+  /** Revokes an API key of the caller's company. */
+  revokeApiKey(actor: TokenSubject, id: string): Promise<void> {
+    const companyId = this.flags.resolveCompany(this.auth.tenantScope(actor));
+    return this.apiKeys.revoke(companyId, id, actor.userId);
+  }
+
+  /** The app behind a raw API key; 401 unless it is a live key. */
+  authenticateApiKey(raw: string | undefined): Promise<ApiKeyClient> {
+    return this.apiKeys.authenticate(raw);
+  }
+
+  /** Every active flag of the key's company, in the shape SDKs evaluate. */
+  async sdkFlags(client: ApiKeyClient): Promise<SdkFlagList> {
+    const flags = await this.flags.list(client.companyId);
+    return { flags: flags.map((flag) => this.flags.sdkView(flag)) };
   }
 
   private createUserWithRoles(

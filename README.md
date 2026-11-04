@@ -168,6 +168,30 @@ Data is stored in the `pgdata` Docker volume, so it survives `docker compose dow
 - `limit` 1–100 (default 20), `offset` ≥ 0. A viewer can read history; only a company admin can roll back.
 - Deleting a company soft-deletes its flags too.
 
+### API keys
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| `POST` | `/api-keys` | `{ "name": string }` | `201` `{ id, name, prefix, createdBy, createdAt, revokedAt, revokedBy, key }`. **`key` is shown only here.** `409` past 20 active keys |
+| `GET` | `/api-keys` | | `200` with the company's keys (revoked too), newest first, without `key` |
+| `DELETE` | `/api-keys/:id` | | `204`. Revokes the key; revoking again is a no-op. `404` for another company's key |
+
+- **Who:** `COMPANY_ADMIN`, for their own company only.
+- **Format:** `tf_` + 43 characters (32 random bytes, base64url). Only its SHA-256 and the first 11 characters (`prefix`, to tell keys apart) are stored, so a lost key can't be shown again: create a new one and revoke the old.
+- **Limit:** 20 active keys per company. The check runs with the company row locked, so two creates at once can't pass it together.
+- A revoked key is kept with `revokedAt` / `revokedBy`. Deleting a company soft-deletes its keys, and they stop working.
+
+### SDK
+
+SDK routes take an API key in the `X-Api-Key` header instead of a login token. A login token can't call `/sdk/*`, and an API key can't call any other route (`401`).
+
+| Method | Path | Response |
+| --- | --- | --- |
+| `GET` | `/sdk/flags` | `200` `{ "flags": [{ key, enabled, rolloutType, rolloutValue, rules, version }] }`: every active flag of the key's company, sorted by key, with an `ETag` header. Send it back as `If-None-Match`: `304` with no body while nothing changed |
+
+- Apps poll `GET /sdk/flags` (live push comes with WebSockets). Each response is the full list, so a deleted flag simply drops out.
+- A missing, malformed, unknown or revoked key returns `401`.
+
 ### Roles
 
 | Method | Path | Response |
@@ -244,6 +268,8 @@ src/
 │  │  ├─ auth.controller.ts         POST /auth/login, /auth/refresh, /auth/logout (public)
 │  │  ├─ jwt-auth.guard.ts          Global guard: every route needs a valid access token unless @Public()
 │  │  ├─ roles.guard.ts             Global guard: 403 unless the token holds one of the route's @Roles
+│  │  ├─ api-key.guard.ts           Guard for SDK routes: 401 unless X-Api-Key is a live key; attaches its company
+│  │  ├─ sdk-auth.decorator.ts      @SdkAuth() (no JWT, API key instead), @SdkClient(): { keyId, companyId }
 │  │  ├─ public.decorator.ts        @Public()
 │  │  ├─ roles.decorator.ts         @Roles(...)
 │  │  └─ current-user.decorator.ts  @CurrentUser(): { userId, companyId, roles } from the token
@@ -256,10 +282,16 @@ src/
 │  ├─ flags/
 │  │  ├─ dto/                 Bodies of POST/PUT /flags and rollback; key, companyId, expectedVersion and history params
 │  │  └─ flags.controller.ts  HTTP routes
+│  ├─ api-keys/
+│  │  ├─ dto/                    Body of POST /api-keys
+│  │  └─ api-keys.controller.ts  Create, list, revoke API keys
+│  ├─ sdk/
+│  │  └─ sdk.controller.ts    GET /sdk/flags (API key, no login token)
 │  └─ roles/
 │     └─ roles.controller.ts  GET /roles
 ├─ common/
 │  ├─ base.entity.ts      Shared columns: id, created_at, updated_at, is_deleted
+│  ├─ sha256.ts           SHA-256 hex, for refresh tokens and API keys
 │  ├─ base.repository.ts  Wraps a TypeORM repository; hides soft-deleted rows; turns Postgres unique violations into UniqueViolationError
 │  └─ unique-violation.error.ts  The error services catch for duplicates (instead of a Postgres code)
 ├─ companies/              Feature module, no controller
@@ -296,6 +328,11 @@ src/
 │  ├─ flag-rule.ts               FlagRule: attribute, value, percent
 │  ├─ flag-key.ts                Key pattern and max rules, shared by the DTOs and the service
 │  └─ flags.module.ts
+├─ api-keys/               Feature module, no controller
+│  ├─ api-key.entity.ts      The api_key table (stores only key hashes)
+│  ├─ api-keys.service.ts    Create (raw key returned once, limit 20), list, revoke, authenticate a raw key
+│  ├─ api-key.repository.ts  Keys of a company, find by hash, count active, revoke if not yet revoked
+│  └─ api-keys.module.ts
 ├─ audit/                  Feature module, no controller (shared by flags and, later, settings)
 │  ├─ audit-event.entity.ts      The audit_event table (before/after snapshots)
 │  ├─ audit.service.ts           Appends an audit row in the caller's transaction; history page; state at a version
@@ -313,6 +350,7 @@ test/
 ├─ e2e-app.ts             Starts the app for e2e tests, resets the test database, logs in
 ├─ auth.e2e-spec.ts       Login, 401/403, tenant scope (404), /users/me, refresh rotation, reuse, logout
 ├─ users.e2e-spec.ts      GET /users: scope, company filter, search, paging, 400s
+├─ sdk.e2e-spec.ts        API keys (once-shown key, limit, revoke, scope) and GET /sdk/flags (shape, ETag/304, 401s)
 └─ app.e2e-spec.ts        GET / is public
 ```
 
@@ -385,9 +423,9 @@ The schema is changed only through Flyway migrations in `db/migration/`. TypeORM
 - Platform users aren't locked; a race could only remove both of two platform admins deleting each other at once, and `npm run seed:admin` recreates one.
 
 **Deleting a company**
-- `FeatureFlagFacade.removeCompany` soft-deletes the company, its users and their role mappings in one transaction.
+- `FeatureFlagFacade.removeCompany` soft-deletes the company, its users and their role mappings, its flags and its API keys in one transaction.
 - When a new feature owns company data (flags, API keys, settings), its cleanup step is added there.
 
 ## Project status
 
-Milestone 1 is in progress. The NestJS project is set up and connected to a local PostgreSQL database through TypeORM, with Flyway managing the schema. Working end to end: the companies API (CRUD with soft delete), the users API (one company per user, argon2-hashed passwords), roles (a user can hold several; managed through `/users/:id/roles`; `GET /roles`; a company always keeps at least one admin), and `seed:admin` for the first platform admin. Authentication: login, refresh (rotating refresh tokens with reuse detection) and logout, with a global JWT guard and role checks on every route. Tenant scoping: company admins only see and change users of their own company. The users API: list with search and paging, rename, delete (sessions revoked, last admin kept), and `GET /users/me`. Flags: create, read, replace and delete with optimistic locking (`expectedVersion`, 409) and an audit row per change in the same transaction. Flag history and one-click rollback (a new version, never deleting history). Next: API keys and the SDK read path. See the [roadmap](docs/hld.md#11-roadmap).
+Milestone 1 is in progress. The NestJS project is set up and connected to a local PostgreSQL database through TypeORM, with Flyway managing the schema. Working end to end: the companies API (CRUD with soft delete), the users API (one company per user, argon2-hashed passwords), roles (a user can hold several; managed through `/users/:id/roles`; `GET /roles`; a company always keeps at least one admin), and `seed:admin` for the first platform admin. Authentication: login, refresh (rotating refresh tokens with reuse detection) and logout, with a global JWT guard and role checks on every route. Tenant scoping: company admins only see and change users of their own company. The users API: list with search and paging, rename, delete (sessions revoked, last admin kept), and `GET /users/me`. Flags: create, read, replace and delete with optimistic locking (`expectedVersion`, 409) and an audit row per change in the same transaction. Flag history and one-click rollback (a new version, never deleting history). API keys (hashed, shown once, revocable) and `GET /sdk/flags` for apps, with ETag polling. Next: flag evaluation (`POST /sdk/evaluate`, COUNT places). See the [roadmap](docs/hld.md#11-roadmap).

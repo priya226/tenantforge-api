@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 import {
   ForbiddenException,
@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 
+import { sha256Hex } from '../common/sha256.js';
 import { ALL_COMPANIES, type TenantScope } from '../common/tenant-scope.js';
 import {
   type Transaction,
@@ -92,7 +93,7 @@ export class AuthService {
   }
 
   async findSession(rawToken: string): Promise<RefreshToken> {
-    const token = await this.tokens.findByHash(hashToken(rawToken));
+    const token = await this.tokens.findByHash(sha256Hex(rawToken));
     if (!token) {
       throw new UnauthorizedException('Invalid refresh token');
     }
@@ -144,7 +145,7 @@ export class AuthService {
   }
 
   async logout(rawToken: string): Promise<void> {
-    const token = await this.tokens.findByHash(hashToken(rawToken));
+    const token = await this.tokens.findByHash(sha256Hex(rawToken));
     if (token) {
       await this.tokens.revokeFamily(token.familyId, new Date());
     }
@@ -166,7 +167,7 @@ export class AuthService {
     const token = tokens.create({
       userId,
       familyId,
-      tokenHash: hashToken(raw),
+      tokenHash: sha256Hex(raw),
       familyExpiresAt,
       expiresAt: new Date(Math.min(idleExpiry, familyExpiresAt.getTime())),
       revokedAt: null,
@@ -189,8 +190,4 @@ export class AuthService {
     });
     return { accessToken, expiresIn: this.accessTtlSeconds, refreshToken };
   }
-}
-
-function hashToken(raw: string): string {
-  return createHash('sha256').update(raw).digest('hex');
 }

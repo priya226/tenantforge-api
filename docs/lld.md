@@ -71,12 +71,20 @@ audit_event(company_id → company, user_id → app_user,                     --
             before_json JSONB, after_json JSONB)
     -- UNIQUE (entity_type, entity_id, version); INDEX (company_id, created_at DESC)
     -- CHECK: CREATE has only after, DELETE has only before, UPDATE/ROLLBACK have both
+
+api_key(company_id → company, name VARCHAR(100), key_prefix,              -- V6
+        key_hash CHAR(64), created_by → app_user,
+        revoked_at NULL, revoked_by NULL → app_user)
+    -- key_hash = SHA-256 hex of the raw key ("tf_" + 32 random bytes); the raw key is never stored
+    -- UNIQUE (key_hash), not partial: revoked and deleted keys stay findable and are never reused
+    -- CHECK revoked_at and revoked_by are set together; INDEX (company_id)
 ```
 
 ### Planned
 
 ```
-api_key(company_id → company, key_hash, revoked_at NULL)
+flag_assignment(company_id → company, flag_id → feature_flag, pool, user_id)
+    -- one row per user holding a COUNT place; UNIQUE (flag_id, pool, user_id)
 
 company_setting(company_id → company, key, value_json JSONB, version INT)
     -- UNIQUE (company_id, key) WHERE is_deleted = false
@@ -127,7 +135,12 @@ WHERE id = $2 AND company_id = $3 AND version = $expectedVersion AND is_deleted 
 | `GET/PUT /settings/{key}` | Admin (viewer: read) | Config; `PUT` takes `expectedVersion` | Planned |
 | `POST /settings/{key}/rollback` | Admin | Roll back to a version | Planned |
 | `GET /audit?type=&key=&user=&from=&to=` | Admin, viewer | History | Planned |
-| `GET /sdk/flags?sinceVersion=`, `GET /sdk/config` | SDK (API key) | Bootstrap and polling | Planned |
+| `POST /api-keys` | Company admin | Create; raw key in this response only; 20 active max (409) | Built |
+| `GET /api-keys` | Company admin | Own company's keys, newest first, no key or hash | Built |
+| `DELETE /api-keys/{id}` | Company admin | Revoke (`revoked_at`, `revoked_by`); idempotent; foreign key 404 | Built |
+| `GET /sdk/flags` | SDK (`X-Api-Key`) | All active flags of the key's company in SDK shape; ETag, `304` when unchanged | Built |
+| `POST /sdk/evaluate` | SDK (`X-Api-Key`) | Evaluate flags for one user on the server; claims COUNT places | Planned |
+| `GET /sdk/config` | SDK (`X-Api-Key`) | Config bootstrap and polling | Planned |
 | `WS /sdk/stream` | SDK (API key) | Live changes for the key's company | Planned |
 
 ### Error mapping
@@ -135,7 +148,7 @@ WHERE id = $2 AND company_id = $3 AND version = $expectedVersion AND is_deleted 
 | Case | Status |
 | --- | --- |
 | DTO validation, bad UUID, role not allowed for the user | 400 |
-| Not logged in / wrong company or role | 401 / 403 |
+| Not logged in, or missing/invalid/revoked API key / wrong company or role | 401 / 403 |
 | Missing or soft-deleted row | 404 |
 | Duplicate (email, flag key), stale `expectedVersion`, removing the last company admin | 409 |
 
@@ -218,4 +231,9 @@ WHERE id = $2 AND company_id = $3 AND version = $expectedVersion AND is_deleted 
 | A company delete soft-deletes its flags without audit rows. | One DELETE audit row per flag (history of a deleted company is not used). |
 | Two rollout modes: `PERCENT` (hash of user id, evaluated in the SDK) and `COUNT` (first N users; the server hands out places). Each rule has its own rollout (PERCENT or COUNT); the flag's rollout covers users who match no rule. COUNT places are counted per rule, keyed by its (attribute, value). | Explicit user-id lists only (admin must pick people); approximating N users as a tiny percent (not exact). |
 | Rules are a JSONB array on the flag, with a database CHECK (JSON path) on each rule's shape. A table is used only for things with their own identity or that are counted/locked on their own (`user_role`, COUNT places). | A `feature_flag_rule` table: rules are only ever read and written with their flag, so a table adds joins, diffs on save and row rebuilds on rollback. |
+| API keys: `tf_` + 32 random bytes; only the SHA-256 and an 11-character prefix are stored; shown once. Company admins manage their own company's keys; at most 20 active (checked with the company row locked). | bcrypt (slow on every request, no indexed lookup, not needed for 256-bit random keys); storing keys encrypted to show them again (a secret to manage). |
+| SDK routes authenticate with `X-Api-Key` through their own guard (`@SdkAuth()`); a login token can't call them and a key can't call admin routes. | API keys as `Authorization: Bearer` (mixes the two kinds of callers in one guard). |
+| Revoking a key sets `revoked_at` / `revoked_by` on the row; no `audit_event` rows for keys. | Deleting the row (loses the record); audit rows (keys have no versions or snapshots). |
+| `GET /sdk/flags` returns the full list with an ETag; `304` when unchanged. Polling now, WebSocket push later. | `?sinceVersion=` with a company-wide counter (extra column, must list deleted flags); `?since=<timestamp>` (clock skew). |
+| COUNT places live in `flag_assignment`, added with flag evaluation (V7) rather than with API keys (V6), so the table ships with the code that names its pools. | Creating it in V6 and changing it later (a new migration for an unused table). |
 | Rollback targets a version number (`toVersion`) and needs `expectedVersion`; deleted flags can't be rolled back. | Targeting an audit event id (less readable for admins); undelete through rollback (needs key-reuse rules; later if needed). |
