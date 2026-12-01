@@ -23,6 +23,8 @@ export type CreateFlagInput = { key: string } & Partial<FlagState>;
 
 export type FlagSnapshot = FlagState & { key: string; version: number };
 
+export type SdkFlag = Omit<FlagSnapshot, 'description'>;
+
 const NEW_FLAG: FlagState = {
   description: null,
   enabled: false,
@@ -56,6 +58,21 @@ export class FlagsService {
   /** The active flag with this key, or 404. */
   async findByKey(companyId: string, key: string): Promise<FeatureFlag> {
     const flag = await this.flags.findByKey(companyId, key);
+    if (!flag) {
+      throw new NotFoundException(`Flag ${key} not found`);
+    }
+    return flag;
+  }
+
+  /** The active flag with this key, locked until the transaction ends; 404 if missing. */
+  async lockByKey(
+    companyId: string,
+    key: string,
+    tx: Transaction,
+  ): Promise<FeatureFlag> {
+    const flag = await this.flags
+      .withTransaction(tx)
+      .findByKeyForUpdate(companyId, key);
     if (!flag) {
       throw new NotFoundException(`Flag ${key} not found`);
     }
@@ -170,6 +187,18 @@ export class FlagsService {
     };
   }
 
+  /** The fields an SDK needs to evaluate the flag. */
+  sdkView(flag: FeatureFlag): SdkFlag {
+    return {
+      key: flag.key,
+      enabled: flag.enabled,
+      rolloutType: flag.rolloutType,
+      rolloutValue: flag.rolloutValue,
+      rules: flag.rules,
+      version: flag.version,
+    };
+  }
+
   private async changeIfVersion(
     flags: FeatureFlagRepository,
     flag: FeatureFlag,
@@ -201,6 +230,11 @@ export class FlagsService {
       if (!attribute || !value) {
         throw new BadRequestException(
           'Each rule needs an attribute and a value',
+        );
+      }
+      if (attribute.includes('=')) {
+        throw new BadRequestException(
+          `Rule attribute ${attribute} can't contain "="`,
         );
       }
       const label = `Rule ${attribute} = ${value}`;

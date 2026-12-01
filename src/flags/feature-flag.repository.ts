@@ -33,6 +33,17 @@ export class FeatureFlagRepository extends BaseRepository<FeatureFlag> {
     return this.findOneBy({ companyId, key });
   }
 
+  /** Like findByKey, but locks the row (FOR UPDATE) until the transaction ends. */
+  findByKeyForUpdate(
+    companyId: string,
+    key: string,
+  ): Promise<FeatureFlag | null> {
+    return this.findOne({
+      where: { companyId, key },
+      lock: { mode: 'pessimistic_write' },
+    });
+  }
+
   /** Applies the changes and bumps the version only if the row is still at expectedVersion; false if not. */
   async updateIfVersion(
     id: string,

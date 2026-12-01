@@ -6,10 +6,12 @@ import {
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 
+import { ApiKeysService } from '../api-keys/api-keys.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { AuthService } from '../auth/auth.service.js';
 import { CompaniesService } from '../companies/companies.service.js';
 import { TransactionRunner } from '../database/transaction-runner.js';
+import { EvaluationService } from '../evaluation/evaluation.service.js';
 import { FeatureFlag } from '../flags/feature-flag.entity.js';
 import { FlagsService } from '../flags/flags.service.js';
 import { RolesService } from '../roles/roles.service.js';
@@ -107,6 +109,10 @@ describe('FeatureFlagFacade', () => {
     resolveCompany: vi.fn(() => COMPANY_ID),
     list: vi.fn(),
     findByKey: vi.fn(() => Promise.resolve(makeFlag(1))),
+    lockByKey: vi.fn(() => {
+      calls.push('lock-flag');
+      return Promise.resolve(makeFlag(2));
+    }),
     create: vi.fn(() => {
       calls.push('create-flag');
       return Promise.resolve(makeFlag(1));
@@ -124,6 +130,7 @@ describe('FeatureFlagFacade', () => {
       return Promise.resolve();
     }),
     snapshot: vi.fn((f: FeatureFlag) => ({ key: f.key, version: f.version })),
+    sdkView: vi.fn((f: FeatureFlag) => ({ key: f.key, version: f.version })),
     assertCanRollBack: vi.fn(),
     restore: vi.fn(() => {
       calls.push('restore-flag');
@@ -139,6 +146,26 @@ describe('FeatureFlagFacade', () => {
     stateAt: vi.fn(() => {
       calls.push('state-at');
       return Promise.resolve({ enabled: false });
+    }),
+  };
+  const apiKeys = {
+    create: vi.fn(() => {
+      calls.push('create-key');
+      return Promise.resolve({ id: 'k1', key: 'tf_raw' });
+    }),
+    list: vi.fn(),
+    revoke: vi.fn(() => Promise.resolve()),
+    authenticate: vi.fn(),
+    softDeleteByCompany: vi.fn(() => {
+      calls.push('api-keys');
+      return Promise.resolve();
+    }),
+  };
+  const evaluation = {
+    quickAnswer: vi.fn(),
+    answerLocked: vi.fn(() => {
+      calls.push('answer-locked');
+      return Promise.resolve(true);
     }),
   };
   const transactions = {
@@ -176,6 +203,8 @@ describe('FeatureFlagFacade', () => {
         { provide: AuthService, useValue: auth },
         { provide: FlagsService, useValue: flags },
         { provide: AuditService, useValue: audit },
+        { provide: ApiKeysService, useValue: apiKeys },
+        { provide: EvaluationService, useValue: evaluation },
         { provide: TransactionRunner, useValue: transactions },
       ],
     }).compile();
@@ -183,12 +212,16 @@ describe('FeatureFlagFacade', () => {
   });
 
   describe('removeCompany', () => {
-    it('deletes the company, its users, their roles and its flags, in one transaction', async () => {
+    it('deletes the company, its users, their roles, its flags and API keys, in one transaction', async () => {
       await facade.removeCompany(COMPANY_ID);
 
       expect(transactions.run).toHaveBeenCalledOnce();
-      expect(calls).toEqual(['company', 'users', 'roles', 'flags']);
+      expect(calls).toEqual(['company', 'users', 'roles', 'flags', 'api-keys']);
       expect(flags.softDeleteByCompany).toHaveBeenCalledWith(COMPANY_ID, 'tx');
+      expect(apiKeys.softDeleteByCompany).toHaveBeenCalledWith(
+        COMPANY_ID,
+        'tx',
+      );
       expect(companies.remove).toHaveBeenCalledWith(COMPANY_ID, 'tx');
       expect(users.softDeleteByCompany).toHaveBeenCalledWith(COMPANY_ID, 'tx');
       expect(roles.removeAllRolesForUsers).toHaveBeenCalledWith(
@@ -681,6 +714,75 @@ describe('FeatureFlagFacade', () => {
         facade.removeFlag(admin, 'missing', 1),
       ).rejects.toBeInstanceOf(NotFoundException);
       expect(transactions.run).not.toHaveBeenCalled();
+    });
+  });
+  describe('API keys and SDK', () => {
+    it('creates a key in the caller company after locking the company row', async () => {
+      const created = await facade.createApiKey(admin, 'Checkout server');
+
+      expect(created).toEqual({ id: 'k1', key: 'tf_raw' });
+      expect(calls).toEqual(['lock', 'create-key']);
+      expect(companies.lockForUpdate).toHaveBeenCalledWith(COMPANY_ID, 'tx');
+      expect(apiKeys.create).toHaveBeenCalledWith(
+        COMPANY_ID,
+        'Checkout server',
+        'admin-1',
+        'tx',
+      );
+    });
+
+    it('revokes a key of the caller company, recording who did it', async () => {
+      await facade.revokeApiKey(admin, 'k1');
+
+      expect(apiKeys.revoke).toHaveBeenCalledWith(COMPANY_ID, 'k1', 'admin-1');
+    });
+
+    it('returns the key company flags in their SDK shape', async () => {
+      const flag = makeFlag(3);
+      flags.list.mockResolvedValue([flag]);
+
+      const result = await facade.sdkFlags({
+        keyId: 'k1',
+        companyId: COMPANY_ID,
+      });
+
+      expect(flags.list).toHaveBeenCalledWith(COMPANY_ID);
+      expect(flags.sdkView).toHaveBeenCalledWith(flag);
+      expect(result).toEqual({ flags: [{ key: 'new-checkout', version: 3 }] });
+    });
+  });
+
+  describe('sdkEvaluate', () => {
+    const client = { keyId: 'k1', companyId: COMPANY_ID };
+    const endUser = { id: 'end-user-1', attributes: {} };
+
+    it('returns the quick answer without a transaction', async () => {
+      evaluation.quickAnswer.mockResolvedValue(false);
+
+      const result = await facade.sdkEvaluate(client, 'new-checkout', endUser);
+
+      expect(flags.findByKey).toHaveBeenCalledWith(COMPANY_ID, 'new-checkout');
+      expect(result).toEqual({ flagKey: 'new-checkout', enabled: false });
+      expect(transactions.run).not.toHaveBeenCalled();
+    });
+
+    it('locks the flag and answers again when a place may be free', async () => {
+      evaluation.quickAnswer.mockResolvedValue(null);
+
+      const result = await facade.sdkEvaluate(client, 'new-checkout', endUser);
+
+      expect(calls).toEqual(['lock-flag', 'answer-locked']);
+      expect(flags.lockByKey).toHaveBeenCalledWith(
+        COMPANY_ID,
+        'new-checkout',
+        'tx',
+      );
+      expect(evaluation.answerLocked).toHaveBeenCalledWith(
+        expect.objectContaining({ version: 2 }),
+        endUser,
+        'tx',
+      );
+      expect(result).toEqual({ flagKey: 'new-checkout', enabled: true });
     });
   });
 });

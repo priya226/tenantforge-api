@@ -159,7 +159,7 @@ Same as 9.2 with `PUT /settings/checkout.maxItems { value: 20, expectedVersion: 
 `POST /flags/{key}/rollback` or `POST /settings/{key}/rollback` with `{ toVersion }` → read that version's snapshot from the audit log → apply it as a **new** change (new version, new audit row) → steps 4–8 above.
 
 ### 9.5 Polling fallback
-While the WebSocket is down, the SDK calls `GET /sdk/flags?sinceVersion=` every 30 s. Any instance answers from the cache.
+While the WebSocket is down (and until push is built), the SDK calls `GET /sdk/flags` every 30 s with `If-None-Match: <last ETag>`. Unchanged → `304` with no body; changed → `200` with the full list, which replaces memory. Any instance answers.
 
 ### 9.6 Flag evaluation inside the SDK
 ```
@@ -186,7 +186,7 @@ Each app is built and deployed separately; the shell loads them at runtime (Modu
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| 1 | NestJS + Postgres: companies, users, roles, auth (JWT), tenant scoping, flags, rules, config, versioning, audit, rollback, 409 | In progress: companies, users, roles, seed admin, auth (JWT + refresh tokens), tenant scoping, flags with versioning, 409, audit, history and rollback done; next API keys + SDK read path, then config |
+| 1 | NestJS + Postgres: companies, users, roles, auth (JWT), tenant scoping, flags, rules, config, versioning, audit, rollback, 409 | In progress: companies, users, roles, seed admin, auth (JWT + refresh tokens), tenant scoping, flags with versioning, 409, audit, history and rollback done; API keys and `GET /sdk/flags` (ETag polling) done; flag evaluation (`POST /sdk/evaluate`, COUNT places) done; next config |
 | 2 | Redis cache + pub/sub, WebSocket delivery, SDK package, demo app reacting live | Planned |
 | 3 | Console: React shell, React flags app, Angular settings app | Planned |
 | 4 | Docker images, GitHub Actions CI, demo deploy | Planned |
