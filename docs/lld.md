@@ -139,7 +139,7 @@ WHERE id = $2 AND company_id = $3 AND version = $expectedVersion AND is_deleted 
 | `GET /api-keys` | Company admin | Own company's keys, newest first, no key or hash | Built |
 | `DELETE /api-keys/{id}` | Company admin | Revoke (`revoked_at`, `revoked_by`); idempotent; foreign key 404 | Built |
 | `GET /sdk/flags` | SDK (`X-Api-Key`) | All active flags of the key's company in SDK shape; ETag, `304` when unchanged | Built |
-| `POST /sdk/evaluate` | SDK (`X-Api-Key`) | Evaluate flags for one user on the server; claims COUNT places | Planned |
+| `POST /sdk/evaluate` | SDK (`X-Api-Key`) | `{ flagKey, user: { id, attributes? } }` → `{ flagKey, enabled }`; claims a COUNT place when one is free; unknown flag 404 | Built |
 | `GET /sdk/config` | SDK (`X-Api-Key`) | Config bootstrap and polling | Planned |
 | `WS /sdk/stream` | SDK (API key) | Live changes for the key's company | Planned |
 
@@ -235,5 +235,7 @@ WHERE id = $2 AND company_id = $3 AND version = $expectedVersion AND is_deleted 
 | SDK routes authenticate with `X-Api-Key` through their own guard (`@SdkAuth()`); a login token can't call them and a key can't call admin routes. | API keys as `Authorization: Bearer` (mixes the two kinds of callers in one guard). |
 | Revoking a key sets `revoked_at` / `revoked_by` on the row; no `audit_event` rows for keys. | Deleting the row (loses the record); audit rows (keys have no versions or snapshots). |
 | `GET /sdk/flags` returns the full list with an ETag; `304` when unchanged. Polling now, WebSocket push later. | `?sinceVersion=` with a company-wide counter (extra column, must list deleted flags); `?since=<timestamp>` (clock skew). |
+| A COUNT claim first checks without a lock: a user who already has a place gets ON, and a full pool gets OFF. Only otherwise does it lock the flag row (`FOR UPDATE`), re-evaluate the locked flag, and take a place if one is free. Places are never taken back, so a full pool stays full; a limit raised at that moment can give one stale OFF. | Locking the flag for every COUNT request (all new users of a full pool queue on one row just to hear no). |
+| The COUNT race test holds `LOCK TABLE flag_assignment IN SHARE MODE` in its own transaction, fires 50 claims, waits until the pool's connections are all blocked on locks, then releases. Without the flag row lock this hands out more places than the limit every time; with it, exactly the limit. | Firing 50 requests and hoping they overlap (they arrive milliseconds apart and pass even without the lock). |
 | COUNT places live in `flag_assignment`, added with flag evaluation (V7) rather than with API keys (V6), so the table ships with the code that names its pools. | Creating it in V6 and changing it later (a new migration for an unused table). |
 | Rollback targets a version number (`toVersion`) and needs `expectedVersion`; deleted flags can't be rolled back. | Targeting an audit event id (less readable for admins); undelete through rollback (needs key-reuse rules; later if needed). |

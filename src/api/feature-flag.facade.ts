@@ -20,6 +20,8 @@ import {
 } from '../companies/companies.service.js';
 import { Company } from '../companies/company.entity.js';
 import { TransactionRunner } from '../database/transaction-runner.js';
+import type { EvalUser } from '../evaluation/evaluate.js';
+import { EvaluationService } from '../evaluation/evaluation.service.js';
 import { FeatureFlag } from '../flags/feature-flag.entity.js';
 import {
   type CreateFlagInput,
@@ -50,6 +52,13 @@ export interface SdkFlagList {
   flags: SdkFlag[];
 }
 
+export type { EvalUser };
+
+export interface SdkEvaluation {
+  flagKey: string;
+  enabled: boolean;
+}
+
 export interface HistoryPage {
   companyId?: string;
   limit: number;
@@ -71,6 +80,7 @@ export class FeatureFlagFacade {
     private readonly flags: FlagsService,
     private readonly audit: AuditService,
     private readonly apiKeys: ApiKeysService,
+    private readonly evaluation: EvaluationService,
     private readonly transactions: TransactionRunner,
   ) {}
 
@@ -418,6 +428,26 @@ export class FeatureFlagFacade {
   async sdkFlags(client: ApiKeyClient): Promise<SdkFlagList> {
     const flags = await this.flags.list(client.companyId);
     return { flags: flags.map((flag) => this.flags.sdkView(flag)) };
+  }
+
+  /** Whether a flag is on for one end user; a COUNT flag may give the user a place. */
+  async sdkEvaluate(
+    client: ApiKeyClient,
+    flagKey: string,
+    user: EvalUser,
+  ): Promise<SdkEvaluation> {
+    const flag = await this.flags.findByKey(client.companyId, flagKey);
+    const enabled =
+      (await this.evaluation.quickAnswer(flag, user)) ??
+      (await this.transactions.run(async (tx) => {
+        const locked = await this.flags.lockByKey(
+          client.companyId,
+          flagKey,
+          tx,
+        );
+        return this.evaluation.answerLocked(locked, user, tx);
+      }));
+    return { flagKey, enabled };
   }
 
   private createUserWithRoles(

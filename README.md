@@ -161,7 +161,7 @@ Data is stored in the `pgdata` Docker volume, so it survives `docker compose dow
 - **Rollout:** the flag and each of its rules pick one of two modes.
   - `PERCENT`: `rolloutValue` 0–100. That share of users gets the flag, decided by hashing the user id, so the same user always gets the same answer.
   - `COUNT`: `rolloutValue` 1–10,000. Only the first that many users get the flag (first come, first served). The server hands out these places; the SDK claim endpoint comes with the SDK work.
-- **Rules:** a list of `{ attribute, value, rolloutType, rolloutValue }` (at most 50). A user whose `attribute` equals `value` gets **that rule's** rollout, which can be `PERCENT` or `COUNT` on its own (e.g. region `IN` → first 10 users, region `US` → 30%). The first matching rule wins; everyone who matches no rule gets the flag's own `rolloutType` / `rolloutValue`. COUNT places are counted per rule, identified by its attribute and value. Two rules for the same attribute and value return `400`.
+- **Rules:** a list of `{ attribute, value, rolloutType, rolloutValue }` (at most 50). A user whose `attribute` equals `value` gets **that rule's** rollout, which can be `PERCENT` or `COUNT` on its own (e.g. region `IN` → first 10 users, region `US` → 30%). The first matching rule wins; everyone who matches no rule gets the flag's own `rolloutType` / `rolloutValue`. COUNT places are counted per rule, identified by its attribute and value. Two rules for the same attribute and value return `400`, and so does an attribute containing `=` (a COUNT pool is named `attribute=value`).
 - **Optimistic locking:** every change sets `version` to the next number. A client sends the version it last read. The update runs as `UPDATE … WHERE version = expected`, so when two admins save the same version, exactly one wins and the other gets `409`.
 - **Audit:** every create, update and delete writes an `audit_event` row in the same transaction, with full before/after snapshots and who made the change. If the change fails, no audit row is written. `GET /flags/:key/history` reads these rows.
 - **Rollback** never deletes history. It copies the `after` state of version `toVersion` into the flag as a new version, writes a `ROLLBACK` audit row, and goes through the same `expectedVersion` check as `PUT`. A rollback can itself be rolled back. Deleted flags can't be rolled back (history and rollback return `404`).
@@ -188,9 +188,11 @@ SDK routes take an API key in the `X-Api-Key` header instead of a login token. A
 | Method | Path | Response |
 | --- | --- | --- |
 | `GET` | `/sdk/flags` | `200` `{ "flags": [{ key, enabled, rolloutType, rolloutValue, rules, version }] }`: every active flag of the key's company, sorted by key, with an `ETag` header. Send it back as `If-None-Match`: `304` with no body while nothing changed |
+| `POST` | `/sdk/evaluate` | Body `{ flagKey, user: { id, attributes? } }` (`id` 1–200 chars; `attributes` at most 50 string values). `200` `{ flagKey, enabled }`. `404` for an unknown or deleted flag, `400` for a bad body |
 
 - Apps poll `GET /sdk/flags` (live push comes with WebSockets). Each response is the full list, so a deleted flag simply drops out.
 - A missing, malformed, unknown or revoked key returns `401`.
+- `POST /sdk/evaluate` runs the same `evaluate()` as the SDK. A COUNT rollout hands out places first come, first served: a user who holds a place stays ON, and once the pool is full new users get OFF. Places are kept when the limit or rules change.
 
 ### Roles
 
@@ -286,7 +288,8 @@ src/
 │  │  ├─ dto/                    Body of POST /api-keys
 │  │  └─ api-keys.controller.ts  Create, list, revoke API keys
 │  ├─ sdk/
-│  │  └─ sdk.controller.ts    GET /sdk/flags (API key, no login token)
+│  │  ├─ sdk.controller.ts    GET /sdk/flags, POST /sdk/evaluate (API key, no login token)
+│  │  └─ dto/evaluate-flag.dto.ts
 │  └─ roles/
 │     └─ roles.controller.ts  GET /roles
 ├─ common/
@@ -333,6 +336,12 @@ src/
 │  ├─ api-keys.service.ts    Create (raw key returned once, limit 20), list, revoke, authenticate a raw key
 │  ├─ api-key.repository.ts  Keys of a company, find by hash, count active, revoke if not yet revoked
 │  └─ api-keys.module.ts
+├─ evaluation/             Feature module, no controller
+│  ├─ evaluate.ts                    Pure evaluate(flag, user): ON, OFF or CLAIM a COUNT place; bucketOf for PERCENT
+│  ├─ evaluation.service.ts          Runs evaluate(); quickAnswer without a lock, answerLocked claims a COUNT place under the flag lock
+│  ├─ flag-assignment.entity.ts      The flag_assignment table (one row per place taken)
+│  ├─ flag-assignment.repository.ts  Find a user's place, count a pool, add a place
+│  └─ evaluation.module.ts
 ├─ audit/                  Feature module, no controller (shared by flags and, later, settings)
 │  ├─ audit-event.entity.ts      The audit_event table (before/after snapshots)
 │  ├─ audit.service.ts           Appends an audit row in the caller's transaction; history page; state at a version
@@ -350,7 +359,7 @@ test/
 ├─ e2e-app.ts             Starts the app for e2e tests, resets the test database, logs in
 ├─ auth.e2e-spec.ts       Login, 401/403, tenant scope (404), /users/me, refresh rotation, reuse, logout
 ├─ users.e2e-spec.ts      GET /users: scope, company filter, search, paging, 400s
-├─ sdk.e2e-spec.ts        API keys (once-shown key, limit, revoke, scope) and GET /sdk/flags (shape, ETag/304, 401s)
+├─ sdk.e2e-spec.ts        API keys (once-shown key, limit, revoke, scope), GET /sdk/flags (shape, ETag/304, 401s) and POST /sdk/evaluate (PERCENT, rules, COUNT pools, 50-way claim race, 404/400/401)
 └─ app.e2e-spec.ts        GET / is public
 ```
 
@@ -428,4 +437,4 @@ The schema is changed only through Flyway migrations in `db/migration/`. TypeORM
 
 ## Project status
 
-Milestone 1 is in progress. The NestJS project is set up and connected to a local PostgreSQL database through TypeORM, with Flyway managing the schema. Working end to end: the companies API (CRUD with soft delete), the users API (one company per user, argon2-hashed passwords), roles (a user can hold several; managed through `/users/:id/roles`; `GET /roles`; a company always keeps at least one admin), and `seed:admin` for the first platform admin. Authentication: login, refresh (rotating refresh tokens with reuse detection) and logout, with a global JWT guard and role checks on every route. Tenant scoping: company admins only see and change users of their own company. The users API: list with search and paging, rename, delete (sessions revoked, last admin kept), and `GET /users/me`. Flags: create, read, replace and delete with optimistic locking (`expectedVersion`, 409) and an audit row per change in the same transaction. Flag history and one-click rollback (a new version, never deleting history). API keys (hashed, shown once, revocable) and `GET /sdk/flags` for apps, with ETag polling. Next: flag evaluation (`POST /sdk/evaluate`, COUNT places). See the [roadmap](docs/hld.md#11-roadmap).
+Milestone 1 is in progress. The NestJS project is set up and connected to a local PostgreSQL database through TypeORM, with Flyway managing the schema. Working end to end: the companies API (CRUD with soft delete), the users API (one company per user, argon2-hashed passwords), roles (a user can hold several; managed through `/users/:id/roles`; `GET /roles`; a company always keeps at least one admin), and `seed:admin` for the first platform admin. Authentication: login, refresh (rotating refresh tokens with reuse detection) and logout, with a global JWT guard and role checks on every route. Tenant scoping: company admins only see and change users of their own company. The users API: list with search and paging, rename, delete (sessions revoked, last admin kept), and `GET /users/me`. Flags: create, read, replace and delete with optimistic locking (`expectedVersion`, 409) and an audit row per change in the same transaction. Flag history and one-click rollback (a new version, never deleting history). API keys (hashed, shown once, revocable) and `GET /sdk/flags` for apps, with ETag polling. Server-side flag evaluation (`POST /sdk/evaluate`) with COUNT places handed out exactly once under a row lock. Next: config. See the [roadmap](docs/hld.md#11-roadmap).

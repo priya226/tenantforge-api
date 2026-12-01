@@ -4,6 +4,7 @@ import {
   IsInt,
   IsNotEmpty,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -24,6 +25,7 @@ export class FlagRuleDto implements FlagRule {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @Matches(/^[^=]*$/, { message: 'attribute can\'t contain "="' })
   attribute!: string;
 
   @Transform(trim)

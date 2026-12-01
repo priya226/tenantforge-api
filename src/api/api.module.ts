@@ -6,6 +6,7 @@ import { AuditModule } from '../audit/audit.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { CompaniesModule } from '../companies/companies.module.js';
 import { DatabaseModule } from '../database/database.module.js';
+import { EvaluationModule } from '../evaluation/evaluation.module.js';
 import { FlagsModule } from '../flags/flags.module.js';
 import { RolesModule } from '../roles/roles.module.js';
 import { UsersModule } from '../users/users.module.js';
@@ -29,6 +30,7 @@ import { UsersController } from './users/users.controller.js';
     FlagsModule,
     AuditModule,
     ApiKeysModule,
+    EvaluationModule,
     DatabaseModule,
   ],
   controllers: [

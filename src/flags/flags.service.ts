@@ -64,6 +64,21 @@ export class FlagsService {
     return flag;
   }
 
+  /** The active flag with this key, locked until the transaction ends; 404 if missing. */
+  async lockByKey(
+    companyId: string,
+    key: string,
+    tx: Transaction,
+  ): Promise<FeatureFlag> {
+    const flag = await this.flags
+      .withTransaction(tx)
+      .findByKeyForUpdate(companyId, key);
+    if (!flag) {
+      throw new NotFoundException(`Flag ${key} not found`);
+    }
+    return flag;
+  }
+
   /** Validates and saves a new flag at version 1; 409 if the key is taken. */
   async create(
     companyId: string,
@@ -215,6 +230,11 @@ export class FlagsService {
       if (!attribute || !value) {
         throw new BadRequestException(
           'Each rule needs an attribute and a value',
+        );
+      }
+      if (attribute.includes('=')) {
+        throw new BadRequestException(
+          `Rule attribute ${attribute} can't contain "="`,
         );
       }
       const label = `Rule ${attribute} = ${value}`;

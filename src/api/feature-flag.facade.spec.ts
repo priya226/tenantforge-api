@@ -11,6 +11,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { AuthService } from '../auth/auth.service.js';
 import { CompaniesService } from '../companies/companies.service.js';
 import { TransactionRunner } from '../database/transaction-runner.js';
+import { EvaluationService } from '../evaluation/evaluation.service.js';
 import { FeatureFlag } from '../flags/feature-flag.entity.js';
 import { FlagsService } from '../flags/flags.service.js';
 import { RolesService } from '../roles/roles.service.js';
@@ -108,6 +109,10 @@ describe('FeatureFlagFacade', () => {
     resolveCompany: vi.fn(() => COMPANY_ID),
     list: vi.fn(),
     findByKey: vi.fn(() => Promise.resolve(makeFlag(1))),
+    lockByKey: vi.fn(() => {
+      calls.push('lock-flag');
+      return Promise.resolve(makeFlag(2));
+    }),
     create: vi.fn(() => {
       calls.push('create-flag');
       return Promise.resolve(makeFlag(1));
@@ -156,6 +161,13 @@ describe('FeatureFlagFacade', () => {
       return Promise.resolve();
     }),
   };
+  const evaluation = {
+    quickAnswer: vi.fn(),
+    answerLocked: vi.fn(() => {
+      calls.push('answer-locked');
+      return Promise.resolve(true);
+    }),
+  };
   const transactions = {
     run: vi.fn((work: (tx: unknown) => Promise<unknown>) => work('tx')),
   };
@@ -192,6 +204,7 @@ describe('FeatureFlagFacade', () => {
         { provide: FlagsService, useValue: flags },
         { provide: AuditService, useValue: audit },
         { provide: ApiKeysService, useValue: apiKeys },
+        { provide: EvaluationService, useValue: evaluation },
         { provide: TransactionRunner, useValue: transactions },
       ],
     }).compile();
@@ -736,6 +749,40 @@ describe('FeatureFlagFacade', () => {
       expect(flags.list).toHaveBeenCalledWith(COMPANY_ID);
       expect(flags.sdkView).toHaveBeenCalledWith(flag);
       expect(result).toEqual({ flags: [{ key: 'new-checkout', version: 3 }] });
+    });
+  });
+
+  describe('sdkEvaluate', () => {
+    const client = { keyId: 'k1', companyId: COMPANY_ID };
+    const endUser = { id: 'end-user-1', attributes: {} };
+
+    it('returns the quick answer without a transaction', async () => {
+      evaluation.quickAnswer.mockResolvedValue(false);
+
+      const result = await facade.sdkEvaluate(client, 'new-checkout', endUser);
+
+      expect(flags.findByKey).toHaveBeenCalledWith(COMPANY_ID, 'new-checkout');
+      expect(result).toEqual({ flagKey: 'new-checkout', enabled: false });
+      expect(transactions.run).not.toHaveBeenCalled();
+    });
+
+    it('locks the flag and answers again when a place may be free', async () => {
+      evaluation.quickAnswer.mockResolvedValue(null);
+
+      const result = await facade.sdkEvaluate(client, 'new-checkout', endUser);
+
+      expect(calls).toEqual(['lock-flag', 'answer-locked']);
+      expect(flags.lockByKey).toHaveBeenCalledWith(
+        COMPANY_ID,
+        'new-checkout',
+        'tx',
+      );
+      expect(evaluation.answerLocked).toHaveBeenCalledWith(
+        expect.objectContaining({ version: 2 }),
+        endUser,
+        'tx',
+      );
+      expect(result).toEqual({ flagKey: 'new-checkout', enabled: true });
     });
   });
 });

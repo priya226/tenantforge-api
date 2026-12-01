@@ -49,6 +49,7 @@ describe('FlagsService', () => {
   const repo = {
     findByCompany: vi.fn(),
     findByKey: vi.fn(),
+    findByKeyForUpdate: vi.fn(),
     findOneBy: vi.fn(),
     updateIfVersion: vi.fn(),
     softDeleteBy: vi.fn(),
@@ -88,6 +89,30 @@ describe('FlagsService', () => {
     await expect(
       service.findByKey(COMPANY_ID, 'missing'),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  describe('lockByKey', () => {
+    it('locks the flag inside the transaction', async () => {
+      const flag = makeFlag();
+      repo.findByKeyForUpdate.mockResolvedValue(flag);
+
+      await expect(
+        service.lockByKey(COMPANY_ID, 'new-checkout', TX),
+      ).resolves.toBe(flag);
+      expect(repo.withTransaction).toHaveBeenCalledWith(TX);
+      expect(repo.findByKeyForUpdate).toHaveBeenCalledWith(
+        COMPANY_ID,
+        'new-checkout',
+      );
+    });
+
+    it('returns 404 when the flag is missing', async () => {
+      repo.findByKeyForUpdate.mockResolvedValue(null);
+
+      await expect(
+        service.lockByKey(COMPANY_ID, 'missing', TX),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
   });
 
   describe('create', () => {
@@ -181,6 +206,27 @@ describe('FlagsService', () => {
         ),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects "=" in a rule attribute with 400, but allows it in the value', async () => {
+      const rule = (attribute: string, value: string) => ({
+        key: 'ok-key',
+        rules: [
+          {
+            attribute,
+            value,
+            rolloutType: 'PERCENT' as const,
+            rolloutValue: 5,
+          },
+        ],
+      });
+
+      await expect(
+        service.create(COMPANY_ID, rule('a=b', 'c'), TX),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(
+        service.create(COMPANY_ID, rule('ref', 'utm=mail'), TX),
+      ).resolves.toMatchObject({ rules: [{ value: 'utm=mail' }] });
     });
 
     it('accepts a COUNT rollout of 1-10000 users', async () => {

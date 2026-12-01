@@ -1,7 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
-import { DataSource } from 'typeorm';
+import { DataSource, type QueryRunner } from 'typeorm';
 
 import {
   ADMIN,
@@ -312,6 +312,210 @@ describe('API keys and SDK (e2e)', () => {
         .expect(204);
 
       await sdkFlags(key, 401);
+    });
+  });
+  describe('POST /sdk/evaluate', () => {
+    let key: string;
+
+    interface Evaluation {
+      flagKey: string;
+      enabled: boolean;
+    }
+
+    async function createFlag(body: Record<string, unknown>, auth = adminAuth) {
+      await http()
+        .post('/flags')
+        .set(auth)
+        .send({ key: 'new-checkout', enabled: true, ...body })
+        .expect(201);
+    }
+
+    function evaluate(
+      userId: string,
+      attributes?: Record<string, string>,
+      status = 200,
+      flagKey = 'new-checkout',
+    ) {
+      return http()
+        .post('/sdk/evaluate')
+        .set('X-Api-Key', key)
+        .send({ flagKey, user: { id: userId, attributes } })
+        .expect(status);
+    }
+
+    async function enabledFor(
+      userId: string,
+      attributes?: Record<string, string>,
+    ): Promise<boolean> {
+      return ((await evaluate(userId, attributes)).body as Evaluation).enabled;
+    }
+
+    async function placesTaken(pool: string): Promise<number> {
+      const rows: { n: string }[] = await app
+        .get(DataSource)
+        .query(
+          'SELECT count(*) AS n FROM flag_assignment WHERE company_id = $1 AND pool = $2',
+          [acme.companyId, pool],
+        );
+      return Number(rows[0].n);
+    }
+
+    async function waitForLockWaiters(gate: QueryRunner): Promise<void> {
+      let last = -1;
+      for (let stable = 0; stable < 3;) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await gate.query('SELECT pg_stat_clear_snapshot()');
+        const rows: { n: string }[] = await gate.query(
+          "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        );
+        const waiting = Number(rows[0].n);
+        stable = waiting > 0 && waiting === last ? stable + 1 : 0;
+        last = waiting;
+      }
+    }
+
+    beforeEach(async () => {
+      key = (await createKey()).key;
+    });
+
+    it('answers PERCENT flags from the bucket and a disabled flag with OFF', async () => {
+      await createFlag({ rolloutType: 'PERCENT', rolloutValue: 100 });
+
+      const res = await evaluate('user-1');
+      expect(res.body).toEqual({ flagKey: 'new-checkout', enabled: true });
+
+      await http()
+        .put('/flags/new-checkout')
+        .set(adminAuth)
+        .send({
+          expectedVersion: 1,
+          enabled: false,
+          rolloutType: 'PERCENT',
+          rolloutValue: 100,
+          rules: [],
+        })
+        .expect(200);
+      expect(await enabledFor('user-1')).toBe(false);
+    });
+
+    it("applies the first matching rule's rollout", async () => {
+      await createFlag({
+        rolloutType: 'PERCENT',
+        rolloutValue: 0,
+        rules: [
+          {
+            attribute: 'plan',
+            value: 'pro',
+            rolloutType: 'PERCENT',
+            rolloutValue: 100,
+          },
+        ],
+      });
+
+      expect(await enabledFor('user-1', { plan: 'pro' })).toBe(true);
+      expect(await enabledFor('user-1', { plan: 'free' })).toBe(false);
+      expect(await enabledFor('user-1')).toBe(false);
+    });
+
+    it('hands out COUNT places first come, first served and keeps them', async () => {
+      await createFlag({ rolloutType: 'COUNT', rolloutValue: 2 });
+
+      expect(await enabledFor('user-1')).toBe(true);
+      expect(await enabledFor('user-2')).toBe(true);
+      expect(await enabledFor('user-3')).toBe(false);
+      expect(await enabledFor('user-1')).toBe(true);
+      expect(await placesTaken('*')).toBe(2);
+    });
+
+    it('counts a COUNT rule in its own pool', async () => {
+      await createFlag({
+        rolloutType: 'COUNT',
+        rolloutValue: 1,
+        rules: [
+          {
+            attribute: 'plan',
+            value: 'pro',
+            rolloutType: 'COUNT',
+            rolloutValue: 1,
+          },
+        ],
+      });
+
+      expect(await enabledFor('pro-1', { plan: 'pro' })).toBe(true);
+      expect(await enabledFor('pro-2', { plan: 'pro' })).toBe(false);
+      expect(await enabledFor('free-1')).toBe(true);
+      expect(await placesTaken('plan=pro')).toBe(1);
+      expect(await placesTaken('*')).toBe(1);
+    });
+
+    it('gives exactly the limit when 50 users claim at once', async () => {
+      await createFlag({ rolloutType: 'COUNT', rolloutValue: 5 });
+      const gate = app.get(DataSource).createQueryRunner();
+      await gate.connect();
+      await gate.startTransaction();
+      await gate.query('LOCK TABLE flag_assignment IN SHARE MODE');
+
+      const claims = Promise.all(
+        Array.from({ length: 50 }, (_, i) => enabledFor(`racer-${i}`)),
+      );
+      await waitForLockWaiters(gate);
+      await gate.commitTransaction();
+      await gate.release();
+      const results = await claims;
+
+      expect(results.filter(Boolean)).toHaveLength(5);
+      expect(await placesTaken('*')).toBe(5);
+    }, 30_000);
+
+    it('returns 404 for an unknown, deleted or other company flag', async () => {
+      await evaluate('user-1', undefined, 404, 'no-such-flag');
+
+      const globexAuth = bearer(
+        (await login(app, globex.adminEmail, PASSWORD)).accessToken,
+      );
+      await createFlag(
+        { rolloutType: 'PERCENT', rolloutValue: 100 },
+        globexAuth,
+      );
+      await evaluate('user-1', undefined, 404);
+
+      await createFlag({ rolloutType: 'PERCENT', rolloutValue: 100 });
+      await http()
+        .delete('/flags/new-checkout?expectedVersion=1')
+        .set(adminAuth)
+        .expect(204);
+      await evaluate('user-1', undefined, 404);
+    });
+
+    it('rejects a bad body with 400 and a missing key with 401', async () => {
+      await createFlag({ rolloutType: 'PERCENT', rolloutValue: 100 });
+      const send = (body: unknown) =>
+        http()
+          .post('/sdk/evaluate')
+          .set('X-Api-Key', key)
+          .send(body as object);
+
+      await send({ flagKey: 'new-checkout' }).expect(400);
+      await send({ flagKey: 'new-checkout', user: { id: '' } }).expect(400);
+      await send({
+        flagKey: 'new-checkout',
+        user: { id: 'u1', attributes: { plan: 3 } },
+      }).expect(400);
+      await send({
+        flagKey: 'new-checkout',
+        user: { id: 'u1' },
+        companyId: globex.companyId,
+      }).expect(400);
+
+      await http()
+        .post('/sdk/evaluate')
+        .send({ flagKey: 'new-checkout', user: { id: 'u1' } })
+        .expect(401);
+      await http()
+        .post('/sdk/evaluate')
+        .set(adminAuth)
+        .send({ flagKey: 'new-checkout', user: { id: 'u1' } })
+        .expect(401);
     });
   });
 });
